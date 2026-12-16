@@ -6,6 +6,11 @@ from lightrag.llm.ollama import ollama_model_complete, ollama_embed
 from lightrag.utils import EmbeddingFunc
 from typing import List, Dict
 from utils import get_lightrag_working_dir
+from prompts import (
+    build_lightrag_system_prompt,
+    lightrag_query_limits,
+    query_role_llm_kwargs,
+)
 
 
 class LightRAGService:
@@ -32,7 +37,12 @@ class LightRAGService:
             # CPU/Local GPU Optimization
             llm_model_max_async=config.get("max_async", 1),
             embedding_func_max_async=config.get("max_async", 1) * 2,
-            addon_params={"timeout": config.get("timeout", 1200)} 
+            addon_params={"timeout": config.get("timeout", 1200)},
+            # Answer generation only. The extract and keyword roles keep
+            # LightRAG's own prompts and default Ollama options.
+            role_llm_configs={
+                "query": {"kwargs": query_role_llm_kwargs()}
+            },
         )
         
         self.query_mode = config.get("lightrag_mode", "mix")
@@ -42,15 +52,33 @@ class LightRAGService:
         for query in query_list:
             # Use aquery (async) instead of query (sync)
             current_mode = mode or self.query_mode
+            system_prompt = build_lightrag_system_prompt(query, current_mode)
+            limits = lightrag_query_limits()
             lightrag_output = await self.rag.aquery(
-                query, 
-                param=QueryParam(mode=current_mode, top_k=num, chunk_top_k=num)
+                query,
+                param=QueryParam(
+                    mode=current_mode,
+                    top_k=num,
+                    chunk_top_k=num,
+                    response_type="1-3 sentences",
+                    **limits,
+                ),
+                system_prompt=system_prompt,
             )
             
-            # Query context structured results using aquery_llm
+            # Query context structured results using aquery_llm.
+            # Same prompt and token caps so the returned chunks match the answer.
             contexts_res = await self.rag.aquery_llm(
-                query, 
-                param=QueryParam(mode=current_mode, only_need_context=True, top_k=num, chunk_top_k=num)
+                query,
+                param=QueryParam(
+                    mode=current_mode,
+                    only_need_context=True,
+                    top_k=num,
+                    chunk_top_k=num,
+                    response_type="1-3 sentences",
+                    **limits,
+                ),
+                system_prompt=system_prompt,
             )
             
             # Extract individual text chunks if available

@@ -5,6 +5,8 @@ import numpy as np
 from typing import List, Dict
 from nano_vectordb import NanoVectorDB
 
+from prompts import GENERATION, build_naive_messages
+
 class NaiveRAGService:
     """
     Standalone Naive RAG Service for baseline comparison.
@@ -76,43 +78,42 @@ class NaiveRAGService:
         self.vdb.save()
         print(f"[NaiveRAG] Initialization complete. Stored {len(upserts)} chunks in NanoVectorDB.")
 
-    async def retrieve(self, query: str, top_k: int = 5) -> List[str]:
+    async def retrieve(self, query: str, top_k: int = 5) -> List[Dict]:
         """Embeds query and retrieves top K chunks from NanoVectorDB."""
         response = await self.client.embed(model=self.embed_model, input=query, truncate=True)
         query_embedding = np.array(response['embeddings'][0])
         
         results = self.vdb.query(query_embedding, top_k=top_k)
-        
-        contexts = [res['text'] for res in results]
-        return contexts
+        chunks = []
+        for res in results:
+            chunks.append({
+                "id": str(res.get("__id__", "")),
+                "text": res.get("text", ""),
+                "source": res.get("source") or res.get("file_path") or res.get("file"),
+                "heading": res.get("heading"),
+            })
+        return chunks
 
-    async def generate(self, contexts: List[str], query: str) -> str:
-        """Generates the final answer using Ollama API directly."""
-        context_str = "\n\n".join(contexts)
-        prompt = f"""
-        You are a helpful assistant answering questions based strictly on the provided context.
-        Context:
-        {context_str}
-        Question: {query}
-        """
-        
-        response = await self.client.chat(model=self.llm_model, messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": query}
-        ])
+    async def generate(self, chunks: List[Dict], query: str) -> str:
+        """Generates the final answer using Ollama. The question is sent once, as the user message."""
+        response = await self.client.chat(
+            model=self.llm_model,
+            messages=build_naive_messages(chunks, query),
+            options=GENERATION.ollama_options(),
+        )
         return response['message']['content']
 
     async def batch_search(self, query_list: List[str], num: int = 5) -> List[List[Dict]]:
         """Compatible interface with LightRAGService."""
         batch_results = []
         for query in query_list:
-            contexts = await self.retrieve(query, top_k=num)
-            answer = await self.generate(contexts, query)
+            chunks = await self.retrieve(query, top_k=num)
+            answer = await self.generate(chunks, query)
             
             batch_results.append([{
                 "id": "naive_rag_phi3",
                 "contents": answer,
-                "contexts": contexts
+                "contexts": [chunk["text"] for chunk in chunks],
             }])
         return batch_results
 
