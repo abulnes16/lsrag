@@ -1,91 +1,127 @@
 "use client";
 
+import { useEffect, useState, type FormEvent } from "react";
+import { Button } from "@/components/ui/Button";
+import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { Select } from "@/components/ui/Select";
+import { TextArea } from "@/components/ui/TextArea";
+import { TextField } from "@/components/ui/TextField";
+import { isLightRagMode, LIGHT_RAG_MODES } from "@/shared/rag";
+import type { LightRagMode, RunAction } from "@/models";
+
 interface ExperimentControlsProps {
   query: string;
-  setQuery: (val: string) => void;
   reference: string;
-  setReference: (val: string) => void;
-  mode: string;
-  setMode: (val: string) => void;
-  isPending: boolean;
-  evalPending: boolean;
-  handleSend: () => void;
-  handleEvaluate: () => void;
+  mode: LightRagMode;
+  action: RunAction;
+  pending: boolean;
+  onQueryChange: (value: string) => void;
+  onReferenceChange: (value: string) => void;
+  onModeChange: (value: LightRagMode) => void;
+  onActionChange: (value: RunAction) => void;
+  onSubmit: () => void;
 }
 
 export default function ExperimentControls({
   query,
-  setQuery,
   reference,
-  setReference,
   mode,
-  setMode,
-  isPending,
-  evalPending,
-  handleSend,
-  handleEvaluate,
+  action,
+  pending,
+  onQueryChange,
+  onReferenceChange,
+  onModeChange,
+  onActionChange,
+  onSubmit,
 }: ExperimentControlsProps) {
-  const isAnyPending = isPending || evalPending;
+  const [referenceError, setReferenceError] = useState(false);
+  const modeInfo = LIGHT_RAG_MODES.find((item) => item.value === mode);
+  const actionHint =
+    action === "evaluate"
+      ? "Scores both answers against the reference. Higher is better for every metric."
+      : "Asks NaiveRAG and LightRAG and does not compute metrics.";
+
+  useEffect(() => {
+    if (referenceError) {
+      document.getElementById("experiment-reference")?.focus();
+    }
+  }, [referenceError]);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (pending || !query.trim()) return;
+    if (action === "evaluate" && !reference.trim()) {
+      setReferenceError(true);
+      return;
+    }
+    setReferenceError(false);
+    onSubmit();
+  };
 
   return (
-    <div className="flex flex-col space-y-4 bg-gray-900/80 backdrop-blur-md p-6 rounded-xl border border-gray-800 shadow-2xl">
-      <div className="flex flex-col md:flex-row md:space-x-4 space-y-3 md:space-y-0">
-        <div className="flex-1 flex flex-col space-y-1">
-          <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Question</label>
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Enter your question (e.g. why did Stalin want control of Eastern Europe?)..."
-            onKeyDown={(e) => e.key === "Enter" && (reference ? handleEvaluate() : handleSend())}
-            className="w-full px-4 py-3 bg-gray-955 border border-gray-800 focus:border-blue-500 text-gray-100 rounded-lg focus:outline-none transition-colors text-sm"
-          />
-        </div>
-        <div className="flex-1 flex flex-col space-y-1">
-          <label className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Ground Truth Reference (Required for Metrics)</label>
-          <input
-            type="text"
-            value={reference}
-            onChange={(e) => setReference(e.target.value)}
-            placeholder="Enter the golden answer reference..."
-            onKeyDown={(e) => e.key === "Enter" && handleEvaluate()}
-            className="w-full px-4 py-3 bg-gray-955 border border-gray-800 focus:border-purple-500 text-gray-100 rounded-lg focus:outline-none transition-colors text-sm"
-          />
-        </div>
+    <form onSubmit={handleSubmit} className="space-y-4 rounded-xl border border-border bg-surface p-4 md:p-6">
+      <TextField
+        id="experiment-question"
+        label="Question"
+        hint="Press Enter to run the selected action."
+        value={query}
+        onChange={(event) => onQueryChange(event.target.value)}
+        placeholder="Ask something the knowledge base can answer"
+        autoComplete="off"
+      />
+      <TextArea
+        id="experiment-reference"
+        label="Reference"
+        hint="Optional. Required only for Compare + evaluate. Enter adds a new line."
+        error={referenceError ? "Add a reference to evaluate metrics." : undefined}
+        value={reference}
+        onChange={(event) => {
+          onReferenceChange(event.target.value);
+          if (event.target.value.trim()) setReferenceError(false);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        placeholder="Golden answer used only when you evaluate metrics"
+        autoComplete="off"
+      />
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,16rem)_1fr] lg:items-start">
+        <Select
+          id="experiment-mode"
+          label="LightRAG mode"
+          hint={modeInfo?.description}
+          value={mode}
+          onChange={(value) => {
+            if (isLightRagMode(value)) onModeChange(value);
+          }}
+          options={LIGHT_RAG_MODES.map((item) => ({ value: item.value, label: item.label }))}
+        />
+        <SegmentedControl<RunAction>
+          label="What this run does"
+          value={action}
+          onChange={onActionChange}
+          hint={actionHint}
+          hintId="experiment-action-hint"
+          options={[
+            { value: "compare", label: "Compare answers" },
+            { value: "evaluate", label: "Compare + evaluate" },
+          ]}
+        />
       </div>
-
-      <div className="flex flex-col sm:flex-row items-center justify-between pt-2 space-y-3 sm:space-y-0">
-        <div className="flex items-center space-x-3 w-full sm:w-auto">
-          <span className="text-sm text-gray-400 font-medium">LSRAG Mode:</span>
-          <select
-            value={mode}
-            onChange={(e) => setMode(e.target.value)}
-            className="px-4 py-2 bg-gray-955 border border-gray-800 text-gray-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer text-sm"
-          >
-            <option value="mix">Mix Mode (Default)</option>
-            <option value="hybrid">Hybrid Mode</option>
-            <option value="local">Local Mode</option>
-            <option value="global">Global Mode</option>
-          </select>
-        </div>
-
-        <div className="flex items-center space-x-4 w-full sm:w-auto justify-end">
-          <button
-            onClick={handleSend}
-            disabled={isAnyPending || !query.trim()}
-            className="px-5 py-2.5 bg-gray-800 hover:bg-gray-700 disabled:opacity-40 text-gray-200 rounded-lg font-semibold transition-all border border-gray-700 w-full sm:w-auto text-sm cursor-pointer"
-          >
-            {isPending ? "Asking..." : "Ask Chat (No Metrics)"}
-          </button>
-          <button
-            onClick={handleEvaluate}
-            disabled={isAnyPending || !query.trim() || !reference.trim()}
-            className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 disabled:opacity-40 text-white rounded-lg font-semibold shadow-lg shadow-purple-500/20 transition-all w-full sm:w-auto text-sm cursor-pointer"
-          >
-            {evalPending ? "Evaluating..." : "Run Evaluation"}
-          </button>
-        </div>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
+        <Button
+          type="submit"
+          loading={pending}
+          disabled={pending || !query.trim()}
+          aria-describedby="experiment-action-hint"
+          className="w-full sm:w-auto"
+        >
+          {pending ? "Running comparison…" : "Run comparison"}
+        </Button>
       </div>
-    </div>
+    </form>
   );
 }
