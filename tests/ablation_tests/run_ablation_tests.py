@@ -1,228 +1,167 @@
-import sys
-import os
-import json
-import time
+import argparse
 import asyncio
-from typing import List, Dict
+import os
+import sys
 
-# Add backend to python path so we can import LightRAG and RAGMetrics
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
-sys.path.append(os.path.join(project_root, 'backend', 'src'))
-sys.path.append(os.path.join(project_root, 'backend'))
+_TESTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_PROJECT_ROOT = os.path.abspath(os.path.join(_TESTS_DIR, ".."))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
-from modules.light_retriever.light_retriever import LightRAGService
-from modules.naive_retriever.naive_retriever import NaiveRAGService
-from modules.metrics.rag_metrics import RAGMetrics
+from tests.benchmark_harness import (
+    ABLATION_VARIANTS,
+    APP_DEFAULTS,
+    ablation_lightrag_config,
+    ablation_naive_config,
+    assert_answer_caches_isolated,
+    build_run_manifest,
+    chunk_settings_from_defaults,
+    load_benchmark_env,
+    load_questions,
+    open_lightrag_service,
+    prepare_import_paths,
+    question_jobs,
+    repo_root,
+    result_paths,
+    run_arm_evaluation,
+    write_final_results,
+    write_run_manifest,
+    run_fingerprint,
+)
 
-VARIANTS = ["naive", "local", "global", "mix"]
 
-async def run_evaluation_for_file(filepath: str, is_corporate: bool):
-    print(f"\n--- Starting evaluation for {os.path.basename(filepath)} ---")
-    
-    with open(filepath, 'r', encoding='utf-8') as f:
-        questions = json.load(f)
-        
-    cache_dir = "corporate_lightrag_cache" if is_corporate else "lightrag_cache"
-    config = {
-        "working_dir": os.path.join(project_root, 'data', cache_dir),
-        # You can adjust these models if your instance uses phi3:mini or another one
-        "llm_model": "llama3.2:3b", 
-        "embed_model": "mxbai-embed-large",
-        "chunk_size": 1200,
-        "chunk_overlap": 100
-    }
-    
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="LSRAG ablation benchmarks (cache-free)")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Evaluate only the first N questions (for example 5)",
+    )
+    parser.add_argument(
+        "--questions",
+        action="append",
+        default=None,
+        help="Question file to run instead of the default general and corporate sets. Repeatable.",
+    )
+    parser.add_argument(
+        "--corporate",
+        action="store_true",
+        help="Force the corporate index when --questions is a file whose name does not say corporate",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="LLM model. Default: phi3:mini, matching backend/main.py",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="Ollama seed. Default: 42")
+    return parser.parse_args(argv)
+
+
+async def run_ablation_file(question_path, corporate, args):
+    project_root = repo_root()
+    llm_model = args.model or APP_DEFAULTS["llm_model"]
+    light_config = ablation_lightrag_config(
+        project_root,
+        corporate,
+        llm_model=llm_model,
+        seed=args.seed,
+    )
+    naive_config = ablation_naive_config(
+        project_root, corporate, llm_model, seed=args.seed
+    )
+    assert_answer_caches_isolated([light_config])
+
+    questions = load_questions(question_path, args.limit)
+    paths = result_paths(os.path.dirname(__file__), question_path, "ablation", args.limit)
+    manifest = build_run_manifest(
+        project_root,
+        question_file=question_path,
+        working_dir=light_config["working_dir"],
+        models={variant: llm_model for variant in ABLATION_VARIANTS},
+        seed=light_config["seed"],
+        chunk_settings=chunk_settings_from_defaults(),
+        enable_llm_cache=False,
+        extra={
+            "modes": list(ABLATION_VARIANTS),
+            "top_k": light_config["top_k"],
+            "limit": args.limit,
+            "answer_cache_paths": {"lightrag": light_config["answer_cache_path"]},
+            "naive_working_dir": naive_config["working_dir"],
+            "corporate": corporate,
+            "benchmark": "ablation",
+        },
+    )
+    write_run_manifest(paths["manifest"], manifest)
+
+    print(f"\n--- Starting evaluation for {os.path.basename(question_path)} ---")
+    print(
+        f"model={llm_model} chunk={light_config['chunk_size']}/{light_config['chunk_overlap']} "
+        f"limit={args.limit} cache=off"
+    )
+
     print("Initializing LightRAG Service...")
-    rag_service = LightRAGService(config)
+    rag_service = await open_lightrag_service(light_config)
     print("Initializing NaiveRAG Service...")
-    
-    naive_config = {
-        "working_dir": os.path.join(project_root, 'data', "corporate_naive_data" if is_corporate else "naive_data"),
-        "llm_model": config["llm_model"],
-        "embed_model": config["embed_model"],
-        "embed_dim": 1024,
-        "chunk_size": config["chunk_size"],
-        "chunk_overlap": config["chunk_overlap"]
-    }
+    from modules.naive_retriever.naive_retriever import NaiveRAGService
+
     naive_service = NaiveRAGService(naive_config)
-    
+
     print("Initializing RAGMetrics Service (requires OPENAI_API_KEY for GPT-4o-mini)...")
+    from modules.metrics.rag_metrics import RAGMetrics
+
     metrics_service = RAGMetrics()
-    
-    results = []
-    output_intermediate = filepath.replace(".json", "_results_intermediate.json")
-    output_final = filepath.replace(".json", "_results_final.json")
-    
-    # Check if we have progress
-    if os.path.exists(output_intermediate):
-        with open(output_intermediate, 'r', encoding='utf-8') as f:
-            results = json.load(f)
-        print(f"Resuming from {len(results)} previously evaluated questions.")
-        
-    start_index = len(results)
-    
-    for i in range(start_index, len(questions)):
-        q_data = questions[i]
-        query = q_data["query"]
-        reference = q_data["reference"]
-        category = q_data.get("category", "unknown")
-        
-        print(f"\n[{i+1}/{len(questions)}] Query: {query}")
-        
-        q_results = {
-            "query": query,
-            "reference": reference,
-            "category": category,
-            "variants": {}
-        }
-        
-        for variant in VARIANTS:
-            print(f"  -> Running Variant: {variant}")
-            try:
-                start_time = time.time()
-                # Run search
-                if variant == "naive":
-                    search_results = await naive_service.search(query, num=5)
-                else:
-                    search_results = await rag_service.search(query, num=5, mode=variant)
-                
-                end_time = time.time()
-                response_time = end_time - start_time
-                
-                # Extract answer and context
-                if isinstance(search_results, list) and len(search_results) > 0:
-                    answer = search_results[0].get("contents", "")
-                    contexts = search_results[0].get("contexts", [])
-                else:
-                    answer = str(search_results)
-                    contexts = []
-                
-                print("     Calculating metrics...")
-                metrics = await metrics_service.calculate_all_metrics(
-                    question=query, 
-                    answer=answer, 
-                    contexts=contexts, 
-                    reference=reference
-                )
-                
-                q_results["variants"][variant] = {
-                    "answer": answer,
-                    "response_time_seconds": response_time,
-                    "metrics": metrics
-                }
-            except Exception as e:
-                print(f"  -> Error in Variant {variant}: {e}")
-                q_results["variants"][variant] = {
-                    "answer": f"ERROR: {str(e)}",
-                    "response_time_seconds": 0,
-                    "metrics": {"faithfulness": 0, "recall": 0, "relevancy": 0, "ndcg": 0}
-                }
-                
-        results.append(q_results)
-        
-        # Save intermediate
-        with open(output_intermediate, 'w', encoding='utf-8') as f:
-            json.dump(results, f, indent=2, ensure_ascii=False)
-            
-    # Calculate Averages
-    print("\n--- Calculating Averages ---")
-    averages = {
-        variant: {
-            "response_time_seconds": 0,
-            "faithfulness": 0,
-            "recall": 0,
-            "relevancy": 0,
-            "ndcg": 0
-        } for variant in VARIANTS
-    }
-    
-    # Also calculate averages by category
-    categories = list(set([r["category"] for r in results]))
-    category_averages = {
-        cat: {
-            variant: {
-                "response_time_seconds": 0,
-                "faithfulness": 0,
-                "recall": 0,
-                "relevancy": 0,
-                "ndcg": 0
-            } for variant in VARIANTS
-        } for cat in categories
-    }
-    category_counts = {cat: 0 for cat in categories}
-    
-    for r in results:
-        cat = r["category"]
-        category_counts[cat] += 1
-        for variant in VARIANTS:
-            v_data = r["variants"].get(variant, {})
-            
-            resp_time = v_data.get("response_time_seconds", 0)
-            mets = v_data.get("metrics", {})
-            f_score = mets.get("faithfulness") or 0
-            r_score = mets.get("recall") or 0
-            rel_score = mets.get("relevancy") or 0
-            n_score = mets.get("ndcg") or 0
-            
-            # Global avgs
-            averages[variant]["response_time_seconds"] += resp_time
-            averages[variant]["faithfulness"] += f_score
-            averages[variant]["recall"] += r_score
-            averages[variant]["relevancy"] += rel_score
-            averages[variant]["ndcg"] += n_score
-            
-            # Category avgs
-            category_averages[cat][variant]["response_time_seconds"] += resp_time
-            category_averages[cat][variant]["faithfulness"] += f_score
-            category_averages[cat][variant]["recall"] += r_score
-            category_averages[cat][variant]["relevancy"] += rel_score
-            category_averages[cat][variant]["ndcg"] += n_score
-            
-    num_questions = len(results)
-    if num_questions > 0:
-        for variant in VARIANTS:
-            for k in averages[variant]:
-                averages[variant][k] /= num_questions
-                
-        for cat in categories:
-            count = category_counts[cat]
-            if count > 0:
-                for variant in VARIANTS:
-                    for k in category_averages[cat][variant]:
-                        category_averages[cat][variant][k] /= count
-                
-    final_output = {
-        "global_averages": averages,
-        "category_averages": category_averages,
-        "details": results
-    }
-    
-    with open(output_final, 'w', encoding='utf-8') as f:
-        json.dump(final_output, f, indent=2, ensure_ascii=False)
-        
-    print(f"\nFinal results saved to {output_final}")
+
+    async def search(variant, query):
+        if variant == "naive":
+            return await naive_service.search(query, num=light_config["top_k"])
+        return await rag_service.search(query, num=light_config["top_k"], mode=variant)
+
+    fingerprint = run_fingerprint(
+        question_path,
+        args.limit,
+        list(ABLATION_VARIANTS),
+        light_config["seed"],
+        ",".join(ABLATION_VARIANTS),
+        False,
+    )
+    results = await run_arm_evaluation(
+        questions,
+        list(ABLATION_VARIANTS),
+        search,
+        metrics_service,
+        "variants",
+        paths["intermediate"],
+        fingerprint,
+    )
+    write_final_results(paths["final"], results, list(ABLATION_VARIANTS), "variants")
+    print(f"\nFinal results saved to {paths['final']}")
+    print(f"Run manifest saved to {paths['manifest']}")
+
 
 async def main():
+    args = parse_args()
     print("=========================================")
     print(" L S R A G  -  A B L A T I O N   T E S T S")
     print("=========================================\n")
     print("WARNING: This script requires OPENAI_API_KEY environment variable to be set.")
-    print("WARNING: This process will take several hours. Progress is saved automatically.\n")
-    
+    print("Answer cache is disabled. Progress is saved automatically.\n")
+
     base_dir = os.path.dirname(__file__)
-    
-    general_file = os.path.join(base_dir, "evaluation_questions.json")
-    corp_file = os.path.join(base_dir, "evaluation_questions_corporate.json")
-    
-    if os.path.exists(general_file):
-        await run_evaluation_for_file(general_file, is_corporate=False)
-    else:
-        print(f"File not found: {general_file}")
-        
-    if os.path.exists(corp_file):
-        await run_evaluation_for_file(corp_file, is_corporate=True)
-    else:
-        print(f"File not found: {corp_file}")
+    jobs = question_jobs(
+        args.questions,
+        args.corporate,
+        os.path.join(base_dir, "evaluation_questions.json"),
+        os.path.join(base_dir, "evaluation_questions_corporate.json"),
+    )
+    for question_path, corporate in jobs:
+        if not os.path.exists(question_path):
+            print(f"File not found: {question_path}")
+            continue
+        await run_ablation_file(question_path, corporate, args)
+
 
 if __name__ == "__main__":
+    load_benchmark_env()
+    prepare_import_paths(_PROJECT_ROOT)
     asyncio.run(main())

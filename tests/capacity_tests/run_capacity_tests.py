@@ -1,242 +1,199 @@
-import sys
-import os
-import json
-import time
+import argparse
 import asyncio
-from typing import List, Dict
-from dotenv import load_dotenv
+import os
+import sys
 
-# Load environment variables (contains OPENAI_API_KEY)
-load_dotenv(os.path.join(os.path.dirname(__file__), '../ablation_tests/.env'))
+_TESTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_PROJECT_ROOT = os.path.abspath(os.path.join(_TESTS_DIR, ".."))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
-# Set default OLLAMA_HOST to localhost for local terminal execution
-os.environ.setdefault("OLLAMA_HOST", "http://localhost:11434")
+from tests.benchmark_harness import (
+    CAPACITY_MODEL_NAMES,
+    assert_answer_caches_isolated,
+    build_run_manifest,
+    capacity_configs,
+    chunk_settings_from_defaults,
+    load_benchmark_env,
+    load_questions,
+    open_lightrag_service,
+    prepare_import_paths,
+    question_jobs,
+    repo_root,
+    result_paths,
+    run_arm_evaluation,
+    write_final_results,
+    write_run_manifest,
+    run_fingerprint,
+)
 
-# Add backend to python path so we can import LightRAG and RAGMetrics
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../..'))
-sys.path.append(os.path.join(project_root, 'backend', 'src'))
-sys.path.append(os.path.join(project_root, 'backend'))
 
-from modules.light_retriever.light_retriever import LightRAGService
-from modules.metrics.rag_metrics import RAGMetrics
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="LSRAG capacity benchmarks (cache-free)")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Evaluate only the first N questions (for example 5)",
+    )
+    parser.add_argument(
+        "--questions",
+        action="append",
+        default=None,
+        help="Question file to run instead of the default general and corporate sets. Repeatable.",
+    )
+    parser.add_argument(
+        "--corporate",
+        action="store_true",
+        help="Force the corporate index when --questions is a file whose name does not say corporate",
+    )
+    parser.add_argument(
+        "--models",
+        default=None,
+        help="Comma-separated capacity arms to run (reduced,base,improved). Default: all",
+    )
+    parser.add_argument(
+        "--mode",
+        default=None,
+        help="LightRAG query mode. Default: hybrid, matching backend/main.py",
+    )
+    parser.add_argument("--seed", type=int, default=None, help="Ollama seed. Default: 42")
+    parser.add_argument(
+        "--model-name",
+        action="append",
+        default=None,
+        help="Override one arm's model as arm=name (for example base=phi3:mini). Repeatable.",
+    )
+    return parser.parse_args(argv)
 
-MODELS = ["reduced", "base", "improved"]
 
-async def run_capacity_evaluation_for_file(filepath: str, is_corporate: bool):
+def _model_keys(raw):
+    if not raw:
+        return list(CAPACITY_MODEL_NAMES)
+    keys = [part.strip() for part in raw.split(",") if part.strip()]
+    unknown = [key for key in keys if key not in CAPACITY_MODEL_NAMES]
+    if unknown:
+        raise SystemExit(
+            f"Unknown --models {unknown}. Choose from {list(CAPACITY_MODEL_NAMES)}"
+        )
+    return keys
+
+
+def _model_name_overrides(pairs):
+    overrides = {}
+    for pair in pairs or []:
+        if "=" not in pair:
+            raise SystemExit(f"--model-name must look like arm=model, got {pair}")
+        arm, name = pair.split("=", 1)
+        arm = arm.strip()
+        name = name.strip()
+        if arm not in CAPACITY_MODEL_NAMES:
+            raise SystemExit(f"Unknown arm in --model-name: {arm}")
+        if not name:
+            raise SystemExit(f"--model-name for {arm} is empty")
+        overrides[arm] = name
+    return overrides
+
+
+async def run_capacity_file(question_path, corporate, args):
+    project_root = repo_root()
+    model_keys = _model_keys(args.models)
+    configs = capacity_configs(
+        project_root,
+        corporate,
+        model_keys=model_keys,
+        mode=args.mode,
+        seed=args.seed,
+        model_names=_model_name_overrides(args.model_name),
+    )
+    assert_answer_caches_isolated(list(configs.values()))
+
+    questions = load_questions(question_path, args.limit)
+    paths = result_paths(os.path.dirname(__file__), question_path, "capacity", args.limit)
+    mode = next(iter(configs.values()))["lightrag_mode"]
+    seed = next(iter(configs.values()))["seed"]
+    manifest = build_run_manifest(
+        project_root,
+        question_file=question_path,
+        working_dir=next(iter(configs.values()))["working_dir"],
+        models={key: cfg["llm_model"] for key, cfg in configs.items()},
+        seed=seed,
+        chunk_settings=chunk_settings_from_defaults(),
+        enable_llm_cache=False,
+        extra={
+            "mode": mode,
+            "top_k": next(iter(configs.values()))["top_k"],
+            "limit": args.limit,
+            "answer_cache_paths": {key: cfg["answer_cache_path"] for key, cfg in configs.items()},
+            "corporate": corporate,
+            "benchmark": "capacity",
+        },
+    )
+    write_run_manifest(paths["manifest"], manifest)
+
     print(f"\n=====================================================")
-    print(f" Starting Capacity Evaluation for {os.path.basename(filepath)}")
+    print(f" Starting Capacity Evaluation for {os.path.basename(question_path)}")
+    print(f" mode={mode} limit={args.limit} cache=off")
     print(f"=====================================================")
-    
-    with open(filepath, 'r', encoding='utf-8') as f:
-        questions = json.load(f)
-        
-    capacity_tests_dir = os.path.dirname(__file__)
-    filename_base = os.path.basename(filepath).replace(".json", "")
-    output_intermediate = os.path.join(capacity_tests_dir, f"capacity_{filename_base}_results_intermediate.json")
-    output_final = os.path.join(capacity_tests_dir, f"capacity_{filename_base}_results_final.json")
-    
-    cache_dir = "corporate_lightrag_cache" if is_corporate else "lightrag_cache"
-    working_dir = os.path.join(project_root, 'data', cache_dir)
-    
-    # Define models configuration
-    models_config = {
-        "reduced": {
-            "llm_model": "qwen2:1.5b",
-            "working_dir": working_dir,
-            "embed_model": "mxbai-embed-large",
-            "chunk_size": 300,
-            "chunk_overlap": 50
-        },
-        "base": {
-            "llm_model": "phi3:mini",
-            "working_dir": working_dir,
-            "embed_model": "mxbai-embed-large",
-            "chunk_size": 300,
-            "chunk_overlap": 50
-        },
-        "improved": {
-            "llm_model": "phi4-mini:3.8b",
-            "working_dir": working_dir,
-            "embed_model": "mxbai-embed-large",
-            "chunk_size": 300,
-            "chunk_overlap": 50
-        }
-    }
-    
-    # Initialize LightRAG services for each model
+
     services = {}
-    for m_key, m_cfg in models_config.items():
-        print(f"Initializing LightRAGService for {m_key} ({m_cfg['llm_model']})...")
-        service = LightRAGService(m_cfg)
-        await service.rag.initialize_storages()
-        services[m_key] = service
-        
+    for key, cfg in configs.items():
+        print(f"Initializing LightRAGService for {key} ({cfg['llm_model']})...")
+        services[key] = await open_lightrag_service(cfg)
+
     print("Initializing RAGMetrics Service (requires OPENAI_API_KEY for GPT-4o-mini)...")
+    from modules.metrics.rag_metrics import RAGMetrics
+
     metrics_service = RAGMetrics()
-    
-    results = []
-    if os.path.exists(output_intermediate):
-        with open(output_intermediate, 'r', encoding='utf-8') as f:
-            results = json.load(f)
-        print(f"Resuming from {len(results)} previously evaluated questions.")
-        
-    start_index = len(results)
-    
-    for i in range(start_index, len(questions)):
-        q_data = questions[i]
-        query = q_data["query"]
-        reference = q_data["reference"]
-        category = q_data.get("category", "unknown")
-        
-        print(f"\n[{i+1}/{len(questions)}] Query: {query}")
-        
-        q_results = {
-            "query": query,
-            "reference": reference,
-            "category": category,
-            "models": {}
-        }
-        
-        for m_key in MODELS:
-            print(f"  -> Running Model: {m_key} ({models_config[m_key]['llm_model']})")
-            try:
-                start_time = time.time()
-                # We always evaluate using the mix mode of LSRAG
-                search_results = await services[m_key].search(query, num=5, mode="mix")
-                end_time = time.time()
-                response_time = end_time - start_time
-                
-                # Extract answer and context
-                if isinstance(search_results, list) and len(search_results) > 0:
-                    answer = search_results[0].get("contents", "")
-                    contexts = search_results[0].get("contexts", [])
-                else:
-                    answer = str(search_results)
-                    contexts = []
-                
-                print("     Calculating metrics...")
-                metrics = await metrics_service.calculate_all_metrics(
-                    question=query, 
-                    answer=answer, 
-                    contexts=contexts, 
-                    reference=reference
-                )
-                
-                q_results["models"][m_key] = {
-                    "answer": answer,
-                    "response_time_seconds": response_time,
-                    "metrics": metrics
-                }
-            except Exception as e:
-                print(f"  -> Error in Model {m_key}: {e}")
-                q_results["models"][m_key] = {
-                    "answer": f"ERROR: {str(e)}",
-                    "response_time_seconds": 0.0,
-                    "metrics": {"faithfulness": 0.0, "recall": 0.0, "relevancy": 0.0, "ndcg": 0.0}
-                }
-                
-        results.append(q_results)
-        
-        # Save intermediate after every question
-        with open(output_intermediate, 'w', encoding='utf-8') as f:
-            json.dump(results, f, indent=2, ensure_ascii=False)
-            
-    # Calculate Averages
-    print("\n--- Calculating Averages ---")
-    averages = {
-        model: {
-            "response_time_seconds": 0.0,
-            "faithfulness": 0.0,
-            "recall": 0.0,
-            "relevancy": 0.0,
-            "ndcg": 0.0
-        } for model in MODELS
-    }
-    
-    categories = list(set([r["category"] for r in results]))
-    category_averages = {
-        cat: {
-            model: {
-                "response_time_seconds": 0.0,
-                "faithfulness": 0.0,
-                "recall": 0.0,
-                "relevancy": 0.0,
-                "ndcg": 0.0
-            } for model in MODELS
-        } for cat in categories
-    }
-    category_counts = {cat: 0 for cat in categories}
-    
-    for r in results:
-        cat = r["category"]
-        category_counts[cat] += 1
-        for model in MODELS:
-            m_data = r["models"].get(model, {})
-            resp_time = m_data.get("response_time_seconds", 0.0)
-            mets = m_data.get("metrics", {})
-            f_score = mets.get("faithfulness") or 0.0
-            r_score = mets.get("recall") or 0.0
-            rel_score = mets.get("relevancy") or 0.0
-            n_score = mets.get("ndcg") or 0.0
-            
-            # Global averages
-            averages[model]["response_time_seconds"] += resp_time
-            averages[model]["faithfulness"] += f_score
-            averages[model]["recall"] += r_score
-            averages[model]["relevancy"] += rel_score
-            averages[model]["ndcg"] += n_score
-            
-            # Category averages
-            category_averages[cat][model]["response_time_seconds"] += resp_time
-            category_averages[cat][model]["faithfulness"] += f_score
-            category_averages[cat][model]["recall"] += r_score
-            category_averages[cat][model]["relevancy"] += rel_score
-            category_averages[cat][model]["ndcg"] += n_score
-            
-    num_questions = len(results)
-    if num_questions > 0:
-        for model in MODELS:
-            for k in averages[model]:
-                averages[model][k] /= num_questions
-                
-        for cat in categories:
-            count = category_counts[cat]
-            if count > 0:
-                for model in MODELS:
-                    for k in category_averages[cat][model]:
-                        category_averages[cat][model][k] /= count
-                        
-    final_output = {
-        "global_averages": averages,
-        "category_averages": category_averages,
-        "details": results
-    }
-    
-    with open(output_final, 'w', encoding='utf-8') as f:
-        json.dump(final_output, f, indent=2, ensure_ascii=False)
-        
-    print(f"\n[+] Capacity evaluation results saved to {output_final}")
+
+    async def search(arm, query):
+        cfg = configs[arm]
+        return await services[arm].search(query, num=cfg["top_k"], mode=cfg["lightrag_mode"])
+
+    fingerprint = run_fingerprint(
+        question_path,
+        args.limit,
+        list(configs),
+        seed,
+        mode,
+        False,
+    )
+    results = await run_arm_evaluation(
+        questions,
+        list(configs),
+        search,
+        metrics_service,
+        "models",
+        paths["intermediate"],
+        fingerprint,
+    )
+    write_final_results(paths["final"], results, list(configs), "models")
+    print(f"\n[+] Capacity evaluation results saved to {paths['final']}")
+    print(f"[+] Run manifest saved to {paths['manifest']}")
+
 
 async def main():
+    args = parse_args()
     print("=====================================================")
     print(" L S R A G   -   C A P A C I T Y   T E S T S")
     print("=====================================================\n")
-    
+
     base_dir = os.path.dirname(__file__)
-    ablation_tests_dir = os.path.abspath(os.path.join(base_dir, "../ablation_tests"))
-    
-    general_file = os.path.join(ablation_tests_dir, "evaluation_questions.json")
-    corp_file = os.path.join(ablation_tests_dir, "evaluation_questions_corporate.json")
-    
-    if os.path.exists(general_file):
-        await run_capacity_evaluation_for_file(general_file, is_corporate=False)
-    else:
-        print(f"File not found: {general_file}")
-        
-    if os.path.exists(corp_file):
-        await run_capacity_evaluation_for_file(corp_file, is_corporate=True)
-    else:
-        print(f"File not found: {corp_file}")
+    ablation_dir = os.path.abspath(os.path.join(base_dir, "..", "ablation_tests"))
+    jobs = question_jobs(
+        args.questions,
+        args.corporate,
+        os.path.join(ablation_dir, "evaluation_questions.json"),
+        os.path.join(ablation_dir, "evaluation_questions_corporate.json"),
+    )
+    for question_path, corporate in jobs:
+        if not os.path.exists(question_path):
+            print(f"File not found: {question_path}")
+            continue
+        await run_capacity_file(question_path, corporate, args)
+
 
 if __name__ == "__main__":
+    load_benchmark_env()
+    prepare_import_paths(_PROJECT_ROOT)
     asyncio.run(main())
