@@ -10,7 +10,7 @@ services:
       - frontend-backend
     depends_on:
       - backend
-    command: sh -c "yarn install && yarn dev"
+    command: sh -c "yarn install --frozen-lockfile && yarn dev"
     environment:
       - NEXT_PUBLIC_API_URL=http://localhost:8000
       - WATCHPACK_POLLING=true

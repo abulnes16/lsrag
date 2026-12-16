@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# Docker image builds are intentionally omitted. The backend image installs
+# Miniconda, faiss-cpu, and the full backend requirements (LightRAG, Ragas,
+# datasets), which is slow and is the heavy install this workflow avoids.
+# The frontend job already runs the same yarn install and Next.js build the
+# frontend image runs. data-provider only copies init_script.sh and init_data.py.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Ruff
+        run: python -m pip install ruff==0.17.7
+
+      - name: Ruff
+        run: ruff check backend tests
+
+      - name: Byte-compile
+        run: python -m compileall backend tests
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Placeholder so `next build` has the only NEXT_PUBLIC_* variable
+      # this app reads. The client falls back to the same URL when it is unset.
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # yarn.lock is v1. Pin classic Yarn so --frozen-lockfile matches the repo.
+      # Node 20 does not ship a Yarn binary; setup-node's built-in Yarn cache
+      # needs Yarn on PATH, so the cache step comes after this install.
+      - name: Install Yarn 1.22.22
+        run: npm install -g yarn@1.22.22
+
+      - name: Resolve Yarn cache directory
+        id: yarn-cache
+        run: echo "dir=$(yarn cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Yarn
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.yarn-cache.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('frontend/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: yarn install --frozen-lockfile
+
+      - name: Lint
+        working-directory: frontend
+        run: yarn lint
+
+      - name: Typecheck
+        working-directory: frontend
+        run: yarn tsc --noEmit
+
+      - name: Build
+        working-directory: frontend
+        run: yarn build

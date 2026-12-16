@@ -1,0 +1,14 @@
+# Read only by Ruff. This file does not change packaging, runtime, or experiments.
+# Starter rules recommended by Ruff: syntax errors and undefined names.
+# Import order, unused imports, typing upgrades, and style rules stay off so
+# the current research code does not need edits.
+
+target-version = "py311"
+
+[lint]
+select = [
+    "E9",
+    "F63",
+    "F7",
+    "F82",
+]

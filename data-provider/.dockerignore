@@ -1,0 +1,23 @@
+# Build context is ./data-provider. The Dockerfile copies only
+# init_script.sh and init_data.py. Keep both. Datasets are written to the
+# mounted /app/data volume (repo-root ./data), not baked into this image.
+
+.git
+**/.git
+
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.venv
+**/venv
+
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+
+# Local cache directory, not the scripts the image runs.
+/data

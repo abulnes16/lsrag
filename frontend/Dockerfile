@@ -3,8 +3,8 @@ FROM node:20-alpine AS base
 FROM base AS builder
 WORKDIR /app
 COPY package.json yarn.lock* ./
-# Omit dependency warnings, install everything
-RUN yarn install --frozen-lockfile || yarn install
+# Install exactly the lockfile. A mismatch must fail the image build.
+RUN yarn install --frozen-lockfile
 
 COPY . .
 # Production build in Next.js 15

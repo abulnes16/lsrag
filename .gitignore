@@ -42,6 +42,7 @@ wheels/
 .pytest_cache/
 .coverage
 htmlcov/
+.ruff_cache/
 
 # Entornos Virtuales
 .env
