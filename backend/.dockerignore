@@ -1,0 +1,29 @@
+# Build context is ./backend. The image copies requirements.txt, main.py,
+# and src/ (including src/data/). Keep those. Runtime datasets are not in
+# this context: compose bind-mounts the repo-root ./data directory and the
+# corporate corpus. backend/.env is applied by compose env_file and by the
+# ./backend:/app mount; the image build does not read an env file.
+
+.git
+**/.git
+
+# Caches and virtualenvs
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+**/htmlcov
+**/.venv
+**/venv
+
+# Secrets. A bare pattern is not used for "data": src/data/ is application code.
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+
+# Local index/cache only (repo gitignores backend/data/).
+/data

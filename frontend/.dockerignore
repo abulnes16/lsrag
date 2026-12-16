@@ -1,0 +1,37 @@
+# Build context is ./frontend. The image needs package.json, yarn.lock,
+# src/, public/, next.config.ts, tsconfig.json, and postcss.config.mjs.
+# No .env* file is committed. NEXT_PUBLIC_API_URL comes from the compose
+# service environment in dev, and from the process environment at build
+# time. The client falls back to http://localhost:8000 when it is unset.
+
+.git
+**/.git
+
+# Host install and build output must not replace the lockfile install
+# or be copied in as a stale Next.js build.
+**/node_modules
+**/.next
+/out
+/build
+/coverage
+**/*.tsbuildinfo
+next-env.d.ts
+
+# Yarn metadata other than the committed yarn.lock
+.pnp
+.pnp.*
+.yarn/cache
+.yarn/install-state.gz
+**/.yarn/cache
+**/.yarn/install-state.gz
+
+# Secrets and local env. None are required in the build context.
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+
+**/*.log
+.vercel
+**/.vercel
