@@ -1,87 +1,189 @@
-import { useState } from "react";
-import { Message, EvaluationMetrics } from "@/models";
-import { api } from "@/services/api";
+import { useRef, useState } from "react";
+import { createId } from "@/shared/id";
+import { timed, type Timed } from "@/shared/timed";
+import type { ColumnResult, ExperimentRun, LightRagMode, QueryResponse, RunAction } from "@/models";
+import { api, toErrorMessage } from "@/services/api";
+
+function columnFromAnswer(text: string | undefined, contexts: string[] | undefined, emptyError: string, roundTripMs?: number): ColumnResult {
+  if (!text || !text.trim()) {
+    return { status: "error", text: "", error: emptyError, contexts, roundTripMs };
+  }
+  return { status: "ok", text, contexts, roundTripMs };
+}
+
+function columnFromTimed(result: Timed<QueryResponse>, label: string): ColumnResult {
+  if (!result.ok) {
+    return { status: "error", text: "", error: result.error, roundTripMs: result.ms };
+  }
+  return columnFromAnswer(result.value.response, result.value.contexts, `${label} returned an empty answer.`, result.ms);
+}
 
 export function useExperiment() {
   const [query, setQuery] = useState("");
   const [reference, setReference] = useState("");
-  const [mode, setMode] = useState("mix");
+  const [mode, setMode] = useState<LightRagMode>("mix");
+  const [action, setAction] = useState<RunAction>("compare");
+  const [runs, setRuns] = useState<ExperimentRun[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const [liveMessage, setLiveMessage] = useState("");
+  const inFlight = useRef(false);
+  const nextNumber = useRef(1);
 
-  const [naiveMessages, setNaiveMessages] = useState<Message[]>([]);
-  const [lightMessages, setLightMessages] = useState<Message[]>([]);
-  const [isPending, setIsPending] = useState(false);
-  const [evalPending, setEvalPending] = useState(false);
-  
-  const [metrics, setMetrics] = useState<EvaluationMetrics | null>(null);
+  const patch = (id: string, updater: (run: ExperimentRun) => ExperimentRun) => {
+    setRuns((prev) => prev.map((run) => (run.id === id ? updater(run) : run)));
+  };
 
-  const handleSend = async () => {
-    if (!query.trim()) return;
+  const placePending = (spec: Pick<ExperimentRun, "id" | "number" | "query" | "reference" | "mode" | "action">, insert: boolean) => {
+    const pendingRun: ExperimentRun = {
+      ...spec,
+      naive: { status: "pending", text: "" },
+      lightrag: { status: "pending", text: "" },
+      metrics: null,
+    };
+    setRuns((prev) => (insert ? [pendingRun, ...prev] : prev.map((run) => (run.id === spec.id ? pendingRun : run))));
+    setSelectedId(spec.id);
+  };
 
-    const currentQuery = query;
-    setQuery("");
-
-    setNaiveMessages((prev) => [...prev, { role: "user", text: currentQuery }]);
-    setLightMessages((prev) => [...prev, { role: "user", text: currentQuery }]);
-    setIsPending(true);
+  const execute = async (spec: Pick<ExperimentRun, "id" | "number" | "query" | "reference" | "mode" | "action">, insert: boolean) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setLiveMessage("");
+    placePending(spec, insert);
 
     try {
-      const [naiveRes, lightRes] = await Promise.allSettled([
-        api.chat(currentQuery, "naiverag"),
-        api.chat(currentQuery, "lightrag", mode),
-      ]);
+      if (spec.action === "compare") {
+        const [naiveColumn, lightColumn] = await Promise.all([
+          timed(() => api.chat(spec.query, "naiverag")).then((result) => {
+            const column = columnFromTimed(result, "NaiveRAG");
+            patch(spec.id, (run) => ({ ...run, naive: column }));
+            return column;
+          }),
+          timed(() => api.chat(spec.query, "lightrag", spec.mode)).then((result) => {
+            const column = columnFromTimed(result, "LightRAG");
+            patch(spec.id, (run) => ({ ...run, lightrag: column }));
+            return column;
+          }),
+        ]);
 
-      if (naiveRes.status === "fulfilled") {
-        setNaiveMessages((prev) => [...prev, { role: "bot", text: naiveRes.value.response }]);
-      } else {
-        setNaiveMessages((prev) => [...prev, { role: "bot", text: "Error fetching NaiveRAG response." }]);
+        if (naiveColumn.status === "error" && lightColumn.status === "error") {
+          setLiveMessage("Both systems failed.");
+        } else if (naiveColumn.status === "error" || lightColumn.status === "error") {
+          setLiveMessage("Comparison finished with an error in one system.");
+        } else {
+          setLiveMessage("Comparison ready.");
+        }
+        return;
       }
 
-      if (lightRes.status === "fulfilled") {
-        setLightMessages((prev) => [...prev, { role: "bot", text: lightRes.value.response }]);
-      } else {
-        setLightMessages((prev) => [...prev, { role: "bot", text: "Error fetching LightRAG response." }]);
+      const started = performance.now();
+      try {
+        const result = await api.evaluate(spec.query, spec.reference, spec.mode);
+        const ms = performance.now() - started;
+        patch(spec.id, (run) => ({
+          ...run,
+          evaluationRoundTripMs: ms,
+          naive: columnFromAnswer(result.naive?.response, result.naive?.contexts, "NaiveRAG returned an empty answer."),
+          lightrag: columnFromAnswer(result.lightrag?.response, result.lightrag?.contexts, "LightRAG returned an empty answer."),
+          metrics: {
+            naive: result.naive?.metrics ?? {},
+            lightrag: result.lightrag?.metrics ?? {},
+          },
+        }));
+        setLiveMessage("Evaluation ready.");
+      } catch (error) {
+        const message = toErrorMessage(error);
+        patch(spec.id, (run) => ({
+          ...run,
+          evaluationRoundTripMs: performance.now() - started,
+          error: message,
+          naive: { status: "error", text: "", error: message },
+          lightrag: { status: "error", text: "", error: message },
+          metrics: null,
+        }));
+        setLiveMessage("");
       }
-    } catch (err) {
-      console.error(err);
     } finally {
-      setIsPending(false);
+      inFlight.current = false;
+      setPending(false);
     }
   };
 
-  const handleEvaluate = async () => {
-    if (!query.trim() || !reference.trim()) return;
+  const run = () => {
+    const currentQuery = query.trim();
+    const currentReference = reference.trim();
+    if (!currentQuery || inFlight.current) return;
+    if (action === "evaluate" && !currentReference) return;
 
-    const currentQuery = query;
-    const currentRef = reference;
-    setQuery("");
-    setReference("");
+    void execute(
+      {
+        id: createId(),
+        number: nextNumber.current++,
+        query: currentQuery,
+        reference: currentReference,
+        mode,
+        action,
+      },
+      true,
+    );
+  };
 
-    setNaiveMessages((prev) => [...prev, { role: "user", text: `${currentQuery}\n\n[Expected Reference: ${currentRef}]` }]);
-    setLightMessages((prev) => [...prev, { role: "user", text: `${currentQuery}\n\n[Expected Reference: ${currentRef}]` }]);
-    setEvalPending(true);
+  const retryRun = (id: string) => {
+    const runRecord = runs.find((item) => item.id === id);
+    if (!runRecord || inFlight.current) return;
+    void execute(
+      {
+        id: runRecord.id,
+        number: runRecord.number,
+        query: runRecord.query,
+        reference: runRecord.reference,
+        mode: runRecord.mode,
+        action: runRecord.action,
+      },
+      false,
+    );
+  };
+
+  const retryColumn = async (id: string, column: "naive" | "lightrag") => {
+    const runRecord = runs.find((item) => item.id === id);
+    if (!runRecord || inFlight.current) return;
+    if (runRecord.action !== "compare") {
+      retryRun(id);
+      return;
+    }
+
+    inFlight.current = true;
+    setPending(true);
+    setLiveMessage("");
+    patch(id, (run) => ({ ...run, [column]: { status: "pending", text: "" } }));
 
     try {
-      const evalRes = await api.evaluate(currentQuery, currentRef, mode);
-
-      const naiveData = evalRes.naive;
-      const lightData = evalRes.lightrag;
-
-      setNaiveMessages((prev) => [...prev, { role: "bot", text: naiveData?.response || "No response received from NaiveRAG." }]);
-      setLightMessages((prev) => [...prev, { role: "bot", text: lightData?.response || "No response received from LSRAG." }]);
-
-      setMetrics({
-        naive: naiveData?.metrics || {},
-        lightrag: lightData?.metrics || {}
-      });
-
-    } catch (err) {
-      console.error("Evaluation error:", err);
-      setNaiveMessages((prev) => [...prev, { role: "bot", text: "Error running NaiveRAG evaluation." }]);
-      setLightMessages((prev) => [...prev, { role: "bot", text: "Error running LSRAG evaluation." }]);
+      const result = await timed(() =>
+        api.chat(
+          runRecord.query,
+          column === "naive" ? "naiverag" : "lightrag",
+          column === "lightrag" ? runRecord.mode : undefined,
+        ),
+      );
+      const next = columnFromTimed(result, column === "naive" ? "NaiveRAG" : "LightRAG");
+      patch(id, (run) => ({ ...run, [column]: next }));
+      setLiveMessage(next.status === "error" ? "" : "Retry finished.");
     } finally {
-      setEvalPending(false);
+      inFlight.current = false;
+      setPending(false);
     }
   };
+
+  const clearHistory = () => {
+    if (inFlight.current) return;
+    setRuns([]);
+    setSelectedId(null);
+    nextNumber.current = 1;
+    setLiveMessage("Run history cleared.");
+  };
+
+  const selected = runs.find((item) => item.id === selectedId) ?? null;
 
   return {
     query,
@@ -90,12 +192,16 @@ export function useExperiment() {
     setReference,
     mode,
     setMode,
-    naiveMessages,
-    lightMessages,
-    isPending,
-    evalPending,
-    metrics,
-    handleSend,
-    handleEvaluate,
+    action,
+    setAction,
+    runs,
+    selected,
+    selectRun: setSelectedId,
+    pending,
+    liveMessage,
+    run,
+    retryRun,
+    retryColumn,
+    clearHistory,
   };
 }

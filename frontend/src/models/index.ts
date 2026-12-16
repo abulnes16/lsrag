@@ -1,8 +1,3 @@
-export interface Message {
-  role: "user" | "bot";
-  text: string;
-}
-
 export type RagType = "lightrag" | "naiverag";
 
 export type LightRagMode = "mix" | "hybrid" | "local" | "global";
