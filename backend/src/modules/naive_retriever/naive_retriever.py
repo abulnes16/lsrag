@@ -24,6 +24,8 @@ class NaiveRAGService:
         
         self.chunk_size = config.get("chunk_size", 300)
         self.chunk_overlap = config.get("chunk_overlap", 50)
+        # Benchmarks pass a seed. The app omits it and keeps Ollama's default sampling.
+        self.seed = config.get("seed")
         
         # Initialize VectorDB
         self.vdb = NanoVectorDB(self.embed_dim, storage_file=self.db_path)
@@ -76,15 +78,28 @@ class NaiveRAGService:
         self.vdb.save()
         print(f"[NaiveRAG] Initialization complete. Stored {len(upserts)} chunks in NanoVectorDB.")
 
-    async def retrieve(self, query: str, top_k: int = 5) -> List[str]:
-        """Embeds query and retrieves top K chunks from NanoVectorDB."""
+    async def retrieve(self, query: str, top_k: int = 5) -> List[Dict]:
+        """Embeds query and retrieves top K chunks from NanoVectorDB.
+
+        Chunk ids already stored at ingest are returned when the vector row
+        has them. Doc ids are included only if a row already carries one;
+        this does not change how documents are ingested.
+        """
         response = await self.client.embed(model=self.embed_model, input=query, truncate=True)
         query_embedding = np.array(response['embeddings'][0])
         
         results = self.vdb.query(query_embedding, top_k=top_k)
         
-        contexts = [res['text'] for res in results]
-        return contexts
+        retrieved = []
+        for res in results:
+            text = res.get("text", "")
+            retrieved.append({
+                "content": text,
+                "chunk_id": res.get("chunk_id") or res.get("__id__"),
+                "doc_id": res.get("doc_id") or res.get("full_doc_id") or res.get("document_id"),
+                "file_path": res.get("file_path"),
+            })
+        return retrieved
 
     async def generate(self, contexts: List[str], query: str) -> str:
         """Generates the final answer using Ollama API directly."""
@@ -96,23 +111,31 @@ class NaiveRAGService:
         Question: {query}
         """
         
-        response = await self.client.chat(model=self.llm_model, messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": query}
-        ])
+        chat_kwargs = {
+            "model": self.llm_model,
+            "messages": [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": query},
+            ],
+        }
+        if self.seed is not None:
+            chat_kwargs["options"] = {"seed": self.seed}
+        response = await self.client.chat(**chat_kwargs)
         return response['message']['content']
 
     async def batch_search(self, query_list: List[str], num: int = 5) -> List[List[Dict]]:
         """Compatible interface with LightRAGService."""
         batch_results = []
         for query in query_list:
-            contexts = await self.retrieve(query, top_k=num)
+            retrieved = await self.retrieve(query, top_k=num)
+            contexts = [item["content"] for item in retrieved if item.get("content")]
             answer = await self.generate(contexts, query)
             
             batch_results.append([{
                 "id": "naive_rag_phi3",
                 "contents": answer,
-                "contexts": contexts
+                "contexts": contexts,
+                "retrieved_chunks": retrieved,
             }])
         return batch_results
 

@@ -69,3 +69,8 @@ corporate_dataset_cleaning_plan.md
 
 # Testing Files 
 generate_evals.py
+
+# Generated benchmark outputs (question sets stay tracked)
+*_results_intermediate.json
+*_results_final.json
+*_run_manifest.json
